@@ -1,0 +1,57 @@
+name: Supabase daily healthcheck
+
+on:
+  schedule:
+    - cron: '17 12 * * *' # 09:17 Uruguay (UTC-3)
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: supabase-dev-healthcheck
+  cancel-in-progress: false
+
+jobs:
+  read-only:
+    if: github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - name: Verify catalog, captures and observations
+        shell: bash
+        env:
+          PGHOST: ${{ vars.SUPABASE_KEEPALIVE_HOST }}
+          PGPORT: '5432'
+          PGDATABASE: postgres
+          PGUSER: macropulse_online_ro.swpithkjviavycrxpwed
+          PGPASSWORD: ${{ secrets.SUPABASE_KEEPALIVE_PASSWORD }}
+          SUPABASE_CA_PEM: ${{ secrets.SUPABASE_KEEPALIVE_CA_PEM }}
+          PGSSLMODE: verify-full
+          PGCONNECT_TIMEOUT: '10'
+          PGOPTIONS: '-c default_transaction_read_only=on -c statement_timeout=10000'
+        run: |
+          set -euo pipefail
+          # Use the exact Session pooler host from this project's Connect panel.
+          if [[ "$PGHOST" != *.pooler.supabase.com || -z "$PGPASSWORD" || -z "$SUPABASE_CA_PEM" ]]; then
+            echo '::error::Missing or invalid healthcheck configuration.'
+            exit 1
+          fi
+          umask 077
+          PGSSLROOTCERT=$(mktemp)
+          export PGSSLROOTCERT
+          trap 'rm -f "$PGSSLROOTCERT"' EXIT
+          printf '%s\n' "$SUPABASE_CA_PEM" > "$PGSSLROOTCERT"
+          unset SUPABASE_CA_PEM
+          command -v psql >/dev/null
+          for view in series capture observation_revision; do
+            # Never log connection parameters, database rows or raw errors.
+            if ! result=$(timeout 25s psql -X -w -qAt -v ON_ERROR_STOP=1 -c \
+                "SELECT EXISTS (SELECT 1 FROM macropulse_online.${view});" 2>/dev/null); then
+              echo "::error::Supabase read-only probe failed: ${view}"
+              exit 1
+            fi
+            if [[ "$result" != t ]]; then
+              echo "::error::Expected populated view: ${view}"
+              exit 1
+            fi
+            echo "PASS: ${view}"
+          done
